@@ -31,11 +31,10 @@ def whorunsudo():
     except subprocess.CalledProcessError:
         return "root"
 
-#Commands
 def init_argparser(parser:argparse.ArgumentParser):
     cmds = parser.add_subparsers(title="Commands",dest="cmds")
 
-    inst = cmds.add_parser("inst",help="Installing new package")
+    inst = cmds.add_parser("inst",help="Installing new package. Run only via sudo")
     inst.add_argument("pkgpath",help="Path to package file")
 
     cmds.add_parser("ls",help="Shows all packages")
@@ -52,6 +51,7 @@ def init_argparser(parser:argparse.ArgumentParser):
     cat = cmds.add_parser("cat",help="Show info about package")
     cat.add_argument("pkg",help="Target package to inspect")
 
+#Commands
 def install(path):
     with zipfile.ZipFile(path,"r") as pkg:
         print("Opened zip stream for .fog file : ",path)
