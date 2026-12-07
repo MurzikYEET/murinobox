@@ -36,11 +36,13 @@ def init_argparser(parser:argparse.ArgumentParser):
 
     inst = cmds.add_parser("inst",help="Installing new package. Run only via sudo")
     inst.add_argument("pkgpath",help="Path to package file")
+    inst.add_argument("-f","--force",default=False,help="Install without questions")
 
     cmds.add_parser("ls",help="Shows all packages")
 
     runc = cmds.add_parser("run",help="Running package")
     runc.add_argument("pkg",help="Target package to run")
+    runc.add_argument("-a","--args",default="",help="Arguments for programm")
 
     rm = cmds.add_parser("rm",help="Removing package")
     rm.add_argument("pkg",help="Target package to full removing")
@@ -52,7 +54,7 @@ def init_argparser(parser:argparse.ArgumentParser):
     cat.add_argument("pkg",help="Target package to inspect")
 
 #Commands
-def install(path):
+def install(path,ask_when_forbidden_mount=True):
     with zipfile.ZipFile(path,"r") as pkg:
         print("Opened zip stream for .fog file : ",path)
         try:
@@ -76,6 +78,9 @@ def install(path):
 
             #Not need
             for bind in parsed["binds"]:
+                if (bind["host"].startswith("/home") or bind["host"].startswith("/root")) and ask_when_forbidden_mount:
+                    if input("Package can read /home/* or /root, continue? y/N : ").lower() != "y":
+                        raise Exception("Aborted by user")
                 guest_path = str(bind["guest"]).lstrip("/")
                 full_path = os.path.join(rootfspath(pkgname), guest_path)
                 os.makedirs(full_path, exist_ok=True)
@@ -85,7 +90,8 @@ def install(path):
             try:
                 pkg.extractall(apppath(pkgname));print(".fog file extracted")
                 subprocess.run(["chmod", "-R", "+x", apppath(pkgname)], check=True);print("Made +x for all extracted files")
-                subprocess.run(["chown", "-R", f"{whorunsudo()}:{whorunsudo()}", apppath(pkgname)], check=True);print("Made +x for all extracted files")
+                subprocess.run(["chown", "-R", f"{whorunsudo()}:{whorunsudo()}", apppath(pkgname)], check=True);print("Made you as owner for all extracted files")
+                subprocess.run(["chown", "-R", f"{whorunsudo()}:{whorunsudo()}", sandboxpath(pkgname)], check=True);print("Made you as owner for sandbox")
             except Exception:
                 raise PermissionError("Cannot use chmod or chown for package") 
 
@@ -107,7 +113,7 @@ def list():
     print(out)
     return 
 
-def run(package):
+def run(package,args=""):
     with open(os.path.join(apppath(package), "murino_meta.json"), "r", encoding="utf-8") as f:
         meta = json.load(f)
         
@@ -127,24 +133,20 @@ def run(package):
     if not os.path.exists(os.path.join(rfp, "elfroot")):os.makedirs(os.path.join(rfp, "elfroot"), exist_ok=True)
 
     mnt_targets = []
-    
-    #Add mounts
-    mnt_targets.append(f"mount --bind {dfp} {os.path.join(rfp, 'appdata')}")
-    mnt_targets.append(f"mount --bind {apppath(package)} {rfp}/elfroot")
 
     #Add custom mounts from murino_meta.json
     for bind in meta["binds"]:
         host_path = bind["host"]
         guest_path = os.path.join(rfp, bind["guest"].lstrip("/"))
         if not os.path.exists(guest_path):os.makedirs(guest_path, exist_ok=True)
-        mnt_targets.append(f"mount --rbind {host_path} {guest_path}")
+        mnt_targets.append(f" -b {host_path}:{bind['guest']}")
+
+    #Add mounts
+    mnt_targets.append(f"-b {dfp}:/appdata")
+    mnt_targets.append(f"-b {apppath(package)}:/elfroot")
 
     #Mk script
-    script = "\n".join(mnt_targets)
-    #script += f"\nchroot {rfp} {relative_exec}"
-
-    #Using proot for isolation
-    script += f"\nproot -r {rfp} -b {dfp}:/appdata -w / /elfroot/{meta["package"]}"
+    script = f"\nproot -r {rfp} -i {os.getuid()}:{os.getgid()}{' '.join(mnt_targets)} -w / /elfroot/{meta['package']} {args}"
 
     cmd = [
         "unshare", "--mount", "--user", "--map-root-user",
@@ -159,7 +161,7 @@ def run(package):
         print_err(f"ST4RTUP ERR0R : {e}")
 
 def remove(package,ask=False):
-    if input("Remove package? y/N : ").lower() != "y":print("Aborted");return
+    if input("Remove package? y/N : ").lower() != "y":raise Exception("Aborted by user")
     print("Шакалим качество и убиваем пакет...")
     paths_to_remove = [
         sandboxpath(package),
@@ -175,12 +177,15 @@ def remove(package,ask=False):
             except Exception as e:
                 print(f"ERR0R {curpath}: {e}")
                 return
+
     print_pass("Пакет распался на органы ^_^. Удаленно")
     print_pass("Package removed")
 
 def removedata(package,ask=False):
     if input("Remove data? y/N : ").lower() != "y":print("Aborted");return
     print("Шакалим качество и убиваем данные пакета...")
+
+    #Destroy
     target = sandboxpath(package)
     if os.path.exists(target):
         def on_rm_error(func, path, exc_info):
@@ -191,6 +196,20 @@ def removedata(package,ask=False):
         except Exception as e:
             print(f"ERR0R {target}: {e}")
             return
+    #And recreate
+    pkgname = package
+    with open(os.path.join(apppath(pkgname),"murino_meta.json"),"r",encoding="utf-8") as file:
+        parsed = json.load(file)
+    os.makedirs(apppath(pkgname));print("Created package folder : ",apppath(pkgname))
+    os.makedirs(rootfspath(pkgname));print("Created RootFS folder : ",rootfspath(pkgname))
+    os.makedirs(datafspath(pkgname));print("Created DataFS folder : ",datafspath(pkgname))
+    for i in ["appdata","elfroot"]:os.makedirs(os.path.join(rootfspath(pkgname),i))
+    for bind in parsed["binds"]:
+        guest_path = str(bind["guest"]).lstrip("/")
+        full_path = os.path.join(rootfspath(pkgname), guest_path)
+        os.makedirs(full_path, exist_ok=True)
+        print("Created custom folder : ", full_path)
+
     print_pass("Данные распались на органы ^_^. Удаленны")
     print_pass("Data removed")
 
