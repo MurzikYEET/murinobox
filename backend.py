@@ -6,6 +6,7 @@ import colorama
 import platform
 import subprocess
 import shutil
+import Xemonity
 
 print_pass = lambda txt:print(colorama.Fore.BLACK,colorama.Back.GREEN," "+txt+" ",colorama.Style.RESET_ALL)
 print_err = lambda txt:print(colorama.Fore.WHITE,colorama.Back.RED," "+txt+" ",colorama.Style.RESET_ALL)
@@ -15,7 +16,32 @@ datafspath = lambda package:os.path.join(rootrunner_home(),".murinobox","pkgs",p
 sandboxpath = lambda package:os.path.join(rootrunner_home(),".murinobox","pkgs",package)
 #mounts = ["proc","dev","sys","tmp","lib","lib64","appdata","elfroot"]
 
-#Methods
+#region Classes
+class Curmeta:
+    def __enter__(self):
+        try:
+            self.f = open("murino_meta.json","r+",encoding="utf-8")
+            self.j = json.load(self.f)
+        except FileNotFoundError:raise Exception("Стоп а где колбаска?\nmurino_meta.json not found")
+        return self.j
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.f.close()
+        return False
+#endregion
+
+#region Methods
+def parse_rawmounts(mounts:str):
+    mounts_unraw = []
+    for i in mounts.split(";"):
+        spl = i.split(":")
+        mounts_unraw.append({"host":spl[0],"guest":spl[1]})
+    return mounts_unraw
+def parse_readable_mounts(mounts:dict):
+    rawbinds = ""
+    for i in mounts:
+        rawbinds += f"{i['host']}:{i['guest']};"
+    rawbinds.rstrip(";")
+    return rawbinds
 def rootrunner_home():
     sudo_user = os.environ.get("SUDO_USER")
     if sudo_user:
@@ -30,8 +56,23 @@ def whorunsudo():
         return result.stdout.strip()
     except subprocess.CalledProcessError:
         return "root"
+def lsr(folder=None, relative=False):
+    if folder is None:
+        folder = os.getcwd()
+    
+    all_files = []
+    for root, dirs, files in os.walk(folder):
+        for file in files:
+            full_path = os.path.join(root, file)
+            if relative:
+                all_files.append(os.path.relpath(full_path, folder))
+            else:
+                all_files.append(full_path)
+    
+    return all_files
 
 def init_argparser(parser:argparse.ArgumentParser):
+    #MurinoBox arg init
     cmds = parser.add_subparsers(title="Commands",dest="cmds")
 
     inst = cmds.add_parser("inst",help="Installing new package. Run only via sudo")
@@ -52,8 +93,81 @@ def init_argparser(parser:argparse.ArgumentParser):
 
     cat = cmds.add_parser("cat",help="Show info about package")
     cat.add_argument("pkg",help="Target package to inspect")
+def init_sdk_argparse(parser:argparse.ArgumentParser):
+    #DrunTK arg init
+    cmds = parser.add_subparsers(title="Commands",dest="cmds")
 
-#Commands
+    cmds.add_parser("new",help="Creating new murino_meta.json in current directory")
+    cmds.add_parser("edit",help="Editing current murino_meta.json")
+    #parser.add_argument("run",help="Creating symlink to current folder and running current package (RUN WITH SUDO!!)")
+    cmds.add_parser("mk",help="'Compiling' current package to .fog file")
+#endregion
+
+#region Commands (DrunTK)
+def newpkg(pkgname,mounts:str,inputpoint=None):
+    #Making out
+    out = {
+        "package" : pkgname,
+        "version_num" : 0,
+        "binds" : parse_rawmounts(mounts)
+    }
+    #Create murino_meta.json
+    with open("murino_meta.json","w",encoding="utf-8") as f:
+        json.dump(out,f,indent=4,ensure_ascii=False)
+    #Mk link if user want it
+    if inputpoint != None:
+        os.symlink(f"./{inputpoint}",f"./{pkgname}")
+    print_pass("If you see it, then murino_meta.json created succesfuly")
+def newpkg_ui():
+    menu = Xemonity.XmntUIList("DrunTK new package wizard")
+    menu.connect_element(Xemonity.Inputbox("pkgname","Package name","com.package.example","MurinoBox ID"))
+    menu.connect_element(Xemonity.Inputbox("prog2run","Name of input-point programm","//SKIP","Name of input-point programm in murino_meta.json dir. Write '//SKIP' for skipping creating"))
+    menu.connect_element(Xemonity.Inputbox("mnts","Mounts","/dev:/dev;/proc:/proc;/sys:/sys;/tmp:/tmp","Targets for mount in style /host1:/guest1;/host2:/guest2"))
+    menu.connect_element(Xemonity.Button("next","Next"))
+    answer = menu.show_sync()
+    if answer["next"]:newpkg(answer["pkgname"],answer["mnts"],answer["prog2run"] if answer["prog2run"].upper() != "//SKIP" else None)
+def editpkg():
+    subprocess.call("nano murino_meta.json",shell=True)
+    return
+    def tget(diction,key):
+        try:return diction[key]
+        except:return "//FB"
+    menu = Xemonity.XmntUIList("DrunTK pkg editor")
+    with Curmeta() as f:
+        menu.connect_element(Xemonity.Inputbox("name","Name",tget(f,"name"),"Showname of package"))
+        menu.connect_element(Xemonity.Inputbox("version_str","Version name",tget(f,"version_str"),"Readable for human version"))
+        menu.connect_element(Xemonity.Inputbox("version_num","Version number",str(tget(f,"version_num")),"Backend version"))
+        menu.connect_element(Xemonity.Inputbox("description","Description",tget(f,"description"),"Description of package"))
+        menu.connect_element(Xemonity.Inputbox("binds","Mounts",parse_readable_mounts(f["binds"]),"Mount targets"))
+        menu.connect_element(Xemonity.Button("commit","Commit"))
+        a = menu.show_sync()
+
+        if not a["commit"]:return
+        
+        for i in list(a.keys()):
+            if a[i] == "//FB" or a[i] == "commit":
+                a.pop(i)
+                continue
+            f[i] = a[i]
+        
+        with open("murino_meta.json","w",encoding="utf-8") as dest:
+            json.dump(f,dest,indent=4,ensure_ascii=False)
+def dir2fog():
+    with Curmeta() as f:
+        filename = f"{f['package']}-{f['version_num']}.fog"
+        with zipfile.ZipFile(filename, "w", zipfile.ZIP_DEFLATED) as zip:
+            targets = lsr(relative=True)
+
+            for i in targets:
+                if i == filename: 
+                    continue
+                zip.write(i, arcname=i)
+                
+            print_pass("Succes")
+        
+#endregion
+
+#region Commands (MurinoBox)
 def install(path,ask_when_forbidden_mount=True):
     with zipfile.ZipFile(path,"r") as pkg:
         print("Opened zip stream for .fog file : ",path)
@@ -116,11 +230,14 @@ def list():
 def run(package,args=""):
     with open(os.path.join(apppath(package), "murino_meta.json"), "r", encoding="utf-8") as f:
         meta = json.load(f)
-        
+
     arch = platform.machine()
     #try:binpath = os.path.join(apppath(package), meta["exec"] + "_" + arch)
     #except:
     binpath = os.path.join(apppath(package),meta["package"])
+    if os.path.islink(binpath):
+        l = os.readlink(binpath)
+        if ".." in l:raise Exception("If programm is symlink, then it cant content ..")
         
     rfp = rootfspath(package)
     dfp = datafspath(package)
@@ -139,6 +256,8 @@ def run(package,args=""):
         host_path = bind["host"]
         guest_path = os.path.join(rfp, bind["guest"].lstrip("/"))
         if not os.path.exists(guest_path):os.makedirs(guest_path, exist_ok=True)
+        if host_path == "/" or ".." in guest_path:
+            raise Exception("Package trying destroy isolation via mounting your real / or using ..")
         mnt_targets.append(f" -b {host_path}:{bind['guest']}")
 
     #Add mounts
@@ -217,3 +336,5 @@ def cat(package):
     path2pkg = os.path.join(apppath(package),"murino_meta.json")
     with open(path2pkg,"r",encoding="utf-8") as f:
         print(f.read())
+
+#endregion
